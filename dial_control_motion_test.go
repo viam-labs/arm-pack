@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/golang/geo/r3"
+	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/resource"
+	generic "go.viam.com/rdk/services/generic"
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/rdk/testutils/inject"
 )
@@ -28,15 +33,18 @@ func newTestService(t *testing.T, cfg *DialControlMotionConfig) *dialControlMoti
 		cfg = &DialControlMotionConfig{}
 	}
 	return &dialControlMotion{
-		logger:         logging.NewTestLogger(t),
-		cfg:            cfg,
-		cancelCtx:      context.Background(),
-		lastDial:       make(map[string]*float64),
-		lastDirection:  make(map[string]float64),
-		pendingMoves:   make(map[string]float64),
-		pendingCounts:  make(map[string]int),
-		smoothedCounts: make(map[string]float64),
-		axisMode:       axisModeTranslation,
+		logger:          logging.NewTestLogger(t),
+		cfg:             cfg,
+		cancelCtx:       context.Background(),
+		lastDial:        make(map[string]*float64),
+		lastDirection:   make(map[string]float64),
+		pendingMoves:    make(map[string]float64),
+		pendingCounts:   make(map[string]int),
+		smoothedCounts:  make(map[string]float64),
+		axisMode:        axisModeTranslation,
+		jogEnabled:      true,
+		lastJogActivity: time.Now(),
+		now:             time.Now,
 	}
 }
 
@@ -624,8 +632,8 @@ func TestFlushMoves_EndPositionError(t *testing.T) {
 }
 
 // TestLifecycle covers the resource-contract methods: Name returns the stored
-// name, Status is an empty map, and Close cancels the context the drain loop
-// selects on.
+// name, Status reports the jog and axis state, and Close cancels the context
+// the drain loop selects on.
 func TestLifecycle(t *testing.T) {
 	s := newTestService(t, &DialControlMotionConfig{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -635,8 +643,9 @@ func TestLifecycle(t *testing.T) {
 	if s.Name() != s.name {
 		t.Errorf("Name() = %v, want %v", s.Name(), s.name)
 	}
-	if st, err := s.Status(context.Background()); err != nil || st == nil {
-		t.Errorf("Status() = (%v, %v), want (empty map, nil)", st, err)
+	st, err := s.Status(context.Background())
+	if err != nil || st["jog_enabled"] != true || st["axis_mode"] != axisModeTranslation {
+		t.Errorf("Status() = (%v, %v), want jog_enabled true and axis_mode translation", st, err)
 	}
 	if err := s.Close(context.Background()); err != nil {
 		t.Fatalf("Close() error: %v", err)
@@ -646,4 +655,472 @@ func TestLifecycle(t *testing.T) {
 	default:
 		t.Error("Close() did not cancel cancelCtx")
 	}
+}
+
+// newJogTestService builds the service through its constructor, as the module
+// does, with an injected arm and, when deck is non-nil, a stream deck.
+func newJogTestService(t *testing.T, cfg *DialControlMotionConfig, deck resource.Resource) *dialControlMotion {
+	t.Helper()
+	deps := resource.Dependencies{arm.Named(cfg.ArmName): inject.NewArm(cfg.ArmName)}
+	if deck != nil {
+		deps[deck.Name()] = deck
+	}
+	res, err := newDialControlMotion(context.Background(), deps, resource.Config{
+		Name:                "dial-control",
+		API:                 generic.API,
+		Model:               DialControlMotion,
+		ConvertedAttributes: cfg,
+	}, logging.NewTestLogger(t))
+	if err != nil {
+		t.Fatalf("newDialControlMotion: %v", err)
+	}
+	s := res.(*dialControlMotion)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	return s
+}
+
+// TestJogStartsOff checks that a newly built service ignores dial turns until
+// the jog wheels are switched on.
+func TestJogStartsOff(t *testing.T) {
+	s := newJogTestService(t, &DialControlMotionConfig{ArmName: "arm"}, nil)
+	st, err := s.Status(context.Background())
+	if err != nil || st["jog_enabled"] != false {
+		t.Fatalf("Status() = (%v, %v), want jog_enabled false", st, err)
+	}
+	for _, v := range []float64{50, 51, 52} {
+		res, err := s.DoCommand(context.Background(), map[string]any{"dial_move_x": v})
+		if err != nil || res["status"] != "jog_disabled" {
+			t.Errorf("dial_move_x %v = (%v, %v), want jog_disabled", v, res, err)
+		}
+	}
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if len(s.pendingMoves) != 0 {
+		t.Errorf("pendingMoves = %v while off, want empty", s.pendingMoves)
+	}
+}
+
+func TestJogCommands(t *testing.T) {
+	ctx := context.Background()
+	s := newTestService(t, &DialControlMotionConfig{})
+	s.jogEnabled = false
+
+	res, err := s.DoCommand(ctx, map[string]any{"toggle_jog": true})
+	if err != nil || res["jog_enabled"] != true {
+		t.Errorf("toggle_jog from off = (%v, %v), want on", res, err)
+	}
+	res, err = s.DoCommand(ctx, map[string]any{"toggle_jog": true})
+	if err != nil || res["jog_enabled"] != false {
+		t.Errorf("toggle_jog from on = (%v, %v), want off", res, err)
+	}
+	res, err = s.DoCommand(ctx, map[string]any{"set_jog_enabled": true})
+	if err != nil || res["jog_enabled"] != true {
+		t.Errorf("set_jog_enabled true = (%v, %v), want on", res, err)
+	}
+	res, err = s.DoCommand(ctx, map[string]any{"get_jog_enabled": true})
+	if err != nil || res["jog_enabled"] != true {
+		t.Errorf("get_jog_enabled = (%v, %v), want on", res, err)
+	}
+	if _, err := s.DoCommand(ctx, map[string]any{"set_jog_enabled": "yes"}); err == nil {
+		t.Error("set_jog_enabled with a string: expected error, got nil")
+	}
+	res, err = s.DoCommand(ctx, map[string]any{"set_jog_enabled": false})
+	if err != nil || res["jog_enabled"] != false {
+		t.Errorf("set_jog_enabled false = (%v, %v), want off", res, err)
+	}
+}
+
+// TestJogOffDropsPending checks that switching off discards turns waiting for
+// the next flush.
+func TestJogOffDropsPending(t *testing.T) {
+	s := newTestService(t, &DialControlMotionConfig{})
+	s.pendingMoves["x"] = 3
+	s.pendingCounts["x"] = 3
+	s.setJogEnabled(false, "set")
+	if len(s.pendingMoves) != 0 || len(s.pendingCounts) != 0 {
+		t.Errorf("after switching off, pending = %v / %v, want empty", s.pendingMoves, s.pendingCounts)
+	}
+}
+
+// TestJogOnMeasuresFromCurrentDial checks that turns while off are tracked but
+// not replayed: the first turn after switching on is one detent from where the
+// dial was left.
+func TestJogOnMeasuresFromCurrentDial(t *testing.T) {
+	s := newTestService(t, &DialControlMotionConfig{})
+	s.jogEnabled = false
+	for _, v := range []float64{50, 70, 90} {
+		if res, _ := s.handleDialMove("x", v); res["status"] != "jog_disabled" {
+			t.Fatalf("turn to %v while off = %v, want jog_disabled", v, res)
+		}
+	}
+	s.setJogEnabled(true, "set")
+	res, err := s.handleDialMove("x", 89.0)
+	if err != nil || res["status"] != "queued" {
+		t.Fatalf("first turn after switching on = (%v, %v), want queued", res, err)
+	}
+	if got := s.pendingMoves["x"]; got != -defaultMoveMM {
+		t.Errorf("pending x = %v, want one step back (%v)", got, -defaultMoveMM)
+	}
+}
+
+// TestJogIdleOff checks the idle switch-off against a fake clock.
+func TestJogIdleOff(t *testing.T) {
+	start := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		idleSec  float64
+		turnAt   time.Duration // a dial turn at this offset; 0 for none
+		checkAt  time.Duration
+		wantOnAt bool
+	}{
+		{name: "default keeps on just under 5 minutes", checkAt: 299 * time.Second, wantOnAt: true},
+		{name: "default switches off at 5 minutes", checkAt: 300 * time.Second, wantOnAt: false},
+		{name: "a turn restarts the wait", turnAt: 200 * time.Second, checkAt: 300 * time.Second, wantOnAt: true},
+		{name: "a turn's wait still runs out", turnAt: 200 * time.Second, checkAt: 500 * time.Second, wantOnAt: false},
+		{name: "configured idle time", idleSec: 30, checkAt: 30 * time.Second, wantOnAt: false},
+		{name: "negative never switches off", idleSec: -1, checkAt: 24 * time.Hour, wantOnAt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := start
+			s := newTestService(t, &DialControlMotionConfig{JogIdleOffSec: tc.idleSec})
+			s.now = func() time.Time { return now }
+			s.jogEnabled = false
+			s.setJogEnabled(true, "set")
+			if tc.turnAt != 0 {
+				now = start.Add(tc.turnAt)
+				if _, err := s.handleDialMove("x", 10.0); err != nil {
+					t.Fatal(err)
+				}
+				if res, _ := s.handleDialMove("x", 11.0); res["status"] != "queued" {
+					t.Fatalf("turn = %v, want queued", res)
+				}
+			}
+			now = start.Add(tc.checkAt)
+			s.switchOffIfIdle()
+			if s.jogEnabled != tc.wantOnAt {
+				t.Errorf("jog_enabled at %v = %v, want %v", tc.checkAt, s.jogEnabled, tc.wantOnAt)
+			}
+		})
+	}
+}
+
+// TestJogIdleOffIgnoresTurnsWhileOff checks that turns while off do not count
+// as activity.
+func TestJogIdleOffIgnoresTurnsWhileOff(t *testing.T) {
+	now := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	s := newTestService(t, &DialControlMotionConfig{})
+	s.now = func() time.Time { return now }
+	s.jogEnabled = false
+	before := s.lastJogActivity
+	now = now.Add(time.Minute)
+	_, _ = s.handleDialMove("x", 10.0)
+	_, _ = s.handleDialMove("x", 11.0)
+	if !s.lastJogActivity.Equal(before) {
+		t.Errorf("lastJogActivity = %v after turns while off, want unchanged (%v)", s.lastJogActivity, before)
+	}
+}
+
+// TestDrainLoopRespectsJog runs the drain loop and checks that pending turns
+// reach the arm only while the jog wheels are on.
+func TestDrainLoopRespectsJog(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		t.Run(jogWord(on), func(t *testing.T) {
+			s := newTestService(t, &DialControlMotionConfig{DrainIntervalMs: 1})
+			var mu sync.Mutex
+			moves := 0
+			s.arm = &inject.Arm{
+				EndPositionFunc: func(context.Context, map[string]any) (spatialmath.Pose, error) {
+					return spatialmath.NewZeroPose(), nil
+				},
+				MoveToPositionFunc: func(context.Context, spatialmath.Pose, map[string]any) error {
+					mu.Lock()
+					moves++
+					mu.Unlock()
+					return nil
+				},
+			}
+			s.jogEnabled = on
+			s.pendingMoves["x"] = 1
+			s.pendingCounts["x"] = 1
+			s.smoothedCounts["x"] = 4
+
+			ctx, cancel := context.WithCancel(context.Background())
+			s.cancelCtx = ctx
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.drainLoop()
+			}()
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+			wg.Wait()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if on && moves != 1 {
+				t.Errorf("moves while on = %d, want 1", moves)
+			}
+			if !on {
+				if moves != 0 {
+					t.Errorf("moves while off = %d, want 0", moves)
+				}
+				if len(s.smoothedCounts) != 0 {
+					t.Errorf("smoothedCounts while off = %v, want cleared", s.smoothedCounts)
+				}
+			}
+		})
+	}
+}
+
+func TestConfigValidateStreamDeck(t *testing.T) {
+	cfg := &DialControlMotionConfig{ArmName: "arm", StreamDeckName: "deck"}
+	if _, _, err := cfg.Validate("p"); err == nil {
+		t.Error("stream_deck_name without jog_key or axis_key: expected error, got nil")
+	}
+	cfg.JogKey = "2"
+	req, opt, err := cfg.Validate("p")
+	if err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if len(req) != 1 {
+		t.Errorf("required deps = %v, want only the arm", req)
+	}
+	if want := generic.Named("deck").String(); len(opt) != 1 || opt[0] != want {
+		t.Errorf("optional deps = %v, want [%s]", opt, want)
+	}
+}
+
+// fakeDeck records the update_display payloads it is sent and fails while err
+// is set.
+type fakeDeck struct {
+	*inject.GenericService
+	mu      sync.Mutex
+	updates []map[string]any
+	err     error
+}
+
+func newFakeDeck() *fakeDeck {
+	d := &fakeDeck{GenericService: inject.NewGenericService("deck")}
+	d.DoFunc = func(_ context.Context, cmd map[string]any) (map[string]any, error) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.err != nil {
+			return nil, d.err
+		}
+		d.updates = append(d.updates, cmd["update_display"].(map[string]any))
+		return map[string]any{}, nil
+	}
+	return d
+}
+
+func (d *fakeDeck) sent() []map[string]any {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]map[string]any(nil), d.updates...)
+}
+
+func sentPaint(update map[string]any, key string) map[string]any {
+	return update["keys"].(map[string]any)[key].(map[string]any)
+}
+
+// TestPaintJogKey checks what the jog key is sent and when, against a fake
+// clock.
+func TestPaintJogKey(t *testing.T) {
+	now := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	deck := newFakeDeck()
+	logger, logs := logging.NewObservedTestLogger(t)
+	s := newTestService(t, &DialControlMotionConfig{StreamDeckName: "deck", JogKey: "2"})
+	s.logger = logger
+	s.deck = deck
+	s.deckKeys = []*deckKey{{key: "2", what: "jog state", paint: s.jogKeyPaint}}
+	s.now = func() time.Time { return now }
+	s.jogEnabled = false
+
+	s.paintDeckKeys()
+	sent := deck.sent()
+	if len(sent) != 1 {
+		t.Fatalf("first paint sent %d updates, want 1", len(sent))
+	}
+	if p := sentPaint(sent[0], "2"); p["text"] != "Jog off" || p["color"] != "red" {
+		t.Errorf("off paint = %v, want Jog off / red", p)
+	}
+
+	now = now.Add(10 * time.Second)
+	s.paintDeckKeys()
+	if n := len(deck.sent()); n != 1 {
+		t.Errorf("unchanged state within the repaint interval sent %d updates, want still 1", n)
+	}
+
+	s.setJogEnabled(true, "set")
+	s.paintDeckKeys()
+	sent = deck.sent()
+	if len(sent) != 2 {
+		t.Fatalf("after switching on sent %d updates, want 2", len(sent))
+	}
+	if p := sentPaint(sent[1], "2"); p["text"] != "Jog on" || p["color"] != "green" {
+		t.Errorf("on paint = %v, want Jog on / green", p)
+	}
+
+	now = now.Add(deckKeyRepaintEvery)
+	s.paintDeckKeys()
+	if n := len(deck.sent()); n != 3 {
+		t.Errorf("after the repaint interval sent %d updates, want 3", n)
+	}
+
+	// A failing deck is logged once and retried on every check.
+	deck.mu.Lock()
+	deck.err = errors.New("deck unplugged")
+	deck.mu.Unlock()
+	s.setJogEnabled(false, "set")
+	s.paintDeckKeys()
+	s.paintDeckKeys()
+	if n := logs.FilterMessage("cannot show the jog state on the stream deck").Len(); n != 1 {
+		t.Errorf("deck error logged %d times, want 1", n)
+	}
+	deck.mu.Lock()
+	deck.err = nil
+	deck.mu.Unlock()
+	s.paintDeckKeys()
+	sent = deck.sent()
+	if p := sentPaint(sent[len(sent)-1], "2"); p["text"] != "Jog off" {
+		t.Errorf("paint after the deck recovered = %v, want Jog off", p)
+	}
+}
+
+// TestJogKeyLoopPaintsOnStartAndChange runs the service with a deck and checks
+// that the key is painted off at startup and on as soon as it is switched on.
+func TestJogKeyLoopPaintsOnStartAndChange(t *testing.T) {
+	deck := newFakeDeck()
+	s := newJogTestService(t, &DialControlMotionConfig{ArmName: "arm", StreamDeckName: "deck", JogKey: "jog"}, deck)
+
+	waitForPaint := func(text string) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if sent := deck.sent(); len(sent) > 0 && sentPaint(sent[len(sent)-1], "jog")["text"] == text {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("the jog key never showed %q; sent %v", text, deck.sent())
+	}
+	waitForPaint("Jog off")
+	if _, err := s.DoCommand(context.Background(), map[string]any{"toggle_jog": true}); err != nil {
+		t.Fatal(err)
+	}
+	waitForPaint("Jog on")
+}
+
+// TestJogMissingDeck checks that a configured deck that is not available
+// leaves the jog wheels working without a display.
+func TestJogMissingDeck(t *testing.T) {
+	s := newJogTestService(t, &DialControlMotionConfig{ArmName: "arm", StreamDeckName: "deck", JogKey: "2"}, nil)
+	if s.deck != nil {
+		t.Fatal("deck set although none was provided")
+	}
+	if res, err := s.DoCommand(context.Background(), map[string]any{"toggle_jog": true}); err != nil || res["jog_enabled"] != true {
+		t.Errorf("toggle_jog without a deck = (%v, %v), want on", res, err)
+	}
+}
+
+func TestConfigValidateAxisKeyOnly(t *testing.T) {
+	cfg := &DialControlMotionConfig{ArmName: "arm", StreamDeckName: "deck", AxisKey: "3"}
+	_, opt, err := cfg.Validate("p")
+	if err != nil {
+		t.Fatalf("Validate with only axis_key: %v", err)
+	}
+	if len(opt) != 1 {
+		t.Errorf("optional deps = %v, want the deck", opt)
+	}
+}
+
+// TestPaintAxisKey checks what the axis key is sent for each mode.
+func TestPaintAxisKey(t *testing.T) {
+	deck := newFakeDeck()
+	s := newTestService(t, &DialControlMotionConfig{StreamDeckName: "deck", AxisKey: "3"})
+	s.deck = deck
+	s.deckKeys = []*deckKey{{key: "3", what: "axis mode", paint: s.axisKeyPaint}}
+
+	s.paintDeckKeys()
+	if _, err := s.toggleAxisMode(); err != nil {
+		t.Fatal(err)
+	}
+	s.paintDeckKeys()
+	if _, err := s.setAxisMode(axisModeTranslation); err != nil {
+		t.Fatal(err)
+	}
+	s.paintDeckKeys()
+
+	sent := deck.sent()
+	want := [][2]string{{"Move XYZ", "gray"}, {"Rotate", "darkorange"}, {"Move XYZ", "gray"}}
+	if len(sent) != len(want) {
+		t.Fatalf("sent %d updates, want %d: %v", len(sent), len(want), sent)
+	}
+	for i, w := range want {
+		if p := sentPaint(sent[i], "3"); p["text"] != w[0] || p["color"] != w[1] {
+			t.Errorf("update %d = %v, want %s / %s", i, p, w[0], w[1])
+		}
+	}
+}
+
+// TestPaintDeckKeysSeparately checks that a key the deck refuses does not hold
+// back the other key.
+func TestPaintDeckKeysSeparately(t *testing.T) {
+	deck := newFakeDeck()
+	deck.DoFunc = func(_ context.Context, cmd map[string]any) (map[string]any, error) {
+		update := cmd["update_display"].(map[string]any)
+		if _, bad := update["keys"].(map[string]any)["missing"]; bad {
+			return nil, errors.New("no key named missing")
+		}
+		deck.mu.Lock()
+		defer deck.mu.Unlock()
+		deck.updates = append(deck.updates, update)
+		return map[string]any{}, nil
+	}
+	s := newTestService(t, &DialControlMotionConfig{StreamDeckName: "deck", JogKey: "missing", AxisKey: "3"})
+	s.deck = deck
+	s.deckKeys = []*deckKey{
+		{key: "missing", what: "jog state", paint: s.jogKeyPaint},
+		{key: "3", what: "axis mode", paint: s.axisKeyPaint},
+	}
+	s.paintDeckKeys()
+	sent := deck.sent()
+	if len(sent) != 1 || sentPaint(sent[0], "3")["text"] != "Move XYZ" {
+		t.Errorf("sent %v, want only the axis key", sent)
+	}
+}
+
+// TestDeckKeyLoopRepaintsAxisKeyOnToggle runs the service with both keys and
+// checks that toggling the axis mode repaints the axis key at once.
+func TestDeckKeyLoopRepaintsAxisKeyOnToggle(t *testing.T) {
+	deck := newFakeDeck()
+	s := newJogTestService(t, &DialControlMotionConfig{ArmName: "arm", StreamDeckName: "deck", JogKey: "jog", AxisKey: "axis"}, deck)
+
+	lastFor := func(key string) string {
+		sent := deck.sent()
+		for i := len(sent) - 1; i >= 0; i-- {
+			if p, ok := sent[i]["keys"].(map[string]any)[key]; ok {
+				return p.(map[string]any)["text"].(string)
+			}
+		}
+		return ""
+	}
+	waitFor := func(key, text string) {
+		t.Helper()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if lastFor(key) == text {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("key %q never showed %q; sent %v", key, text, deck.sent())
+	}
+	waitFor("jog", "Jog off")
+	waitFor("axis", "Move XYZ")
+	if _, err := s.DoCommand(context.Background(), map[string]any{"toggle_axis_mode": true}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("axis", "Rotate")
 }

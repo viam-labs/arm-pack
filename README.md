@@ -11,7 +11,7 @@ This module provides the following models:
 | Model                                                                                 | API                   | Description                                                                                                                                                            |
 | ------------------------------------------------------------------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`viam:arm-pack:action-sequence-service`](#model-viamarm-packaction-sequence-service) | `rdk:service:generic` | Runs a configured, ordered list of gripper `grab`/`open` and saved-position `move_position` actions when triggered with `DoCommand`.                                   |
-| [`viam:arm-pack:dial-control-motion`](#model-viamarm-packdial-control-motion)         | `rdk:service:generic` | Translates dial input into relative end-effector translations and rotations of a configured arm, with speed-based acceleration and a translation/rotation mode toggle. |
+| [`viam:arm-pack:dial-control-motion`](#model-viamarm-packdial-control-motion)         | `rdk:service:generic` | Translates dial input into relative end-effector translations and rotations of a configured arm, with speed-based acceleration, a translation/rotation mode toggle, and an on/off switch that starts off. |
 
 ## Model: `viam:arm-pack:action-sequence-service`
 
@@ -129,6 +129,10 @@ between flushes are combined. Turning the dial faster raises a per-axis
 acceleration multiplier, so quick spins cover more distance per detent than
 slow, precise turns.
 
+The jog wheels start off: dial turns move the arm only after they are switched
+on (see [Jog on/off](#jog-onoff)), and they switch themselves off again after
+five minutes without a turn.
+
 ### Configuration
 
 The following attribute template can be used to configure this model:
@@ -152,7 +156,11 @@ The following attribute template can be used to configure this model:
   "accel_rotation_threshold_count": <float>,
   "accel_rotation_max_multiplier": <float>,
   "accel_rotation_exponent": <float>,
-  "accel_rotation_smoothing_alpha": <float>
+  "accel_rotation_smoothing_alpha": <float>,
+  "jog_idle_off_sec": <float>,
+  "stream_deck_name": "<string>",
+  "jog_key": "<string>",
+  "axis_key": "<string>"
 }
 ```
 
@@ -180,6 +188,10 @@ The following attributes are available for this model:
 | `accel_rotation_max_multiplier`  | float  | Optional  | Override of `accel_max_multiplier` for rotation axes. Falls back to the translation value.                                                    |
 | `accel_rotation_exponent`        | float  | Optional  | Override of `accel_exponent` for rotation axes. Falls back to the translation value.                                                          |
 | `accel_rotation_smoothing_alpha` | float  | Optional  | Override of `accel_smoothing_alpha` for rotation axes. Falls back to the translation value.                                                   |
+| `jog_idle_off_sec`               | float  | Optional  | Seconds without a dial turn before the jog wheels switch themselves off. Defaults to `300`. A negative value keeps them on until switched off. |
+| `stream_deck_name`               | string | Optional  | Stream deck service whose `jog_key` and `axis_key` show the jog state and axis mode. Added as an optional dependency. Needs at least one of the two keys. |
+| `jog_key`                        | string | Optional  | The key on `stream_deck_name` that shows whether the jog wheels are on, by index or name.                                                     |
+| `axis_key`                       | string | Optional  | The key on `stream_deck_name` that shows the axis mode, by index or name.                                                                     |
 
 The acceleration multiplier for an axis is computed every drain window as:
 
@@ -199,7 +211,10 @@ multiplier = clamp((smoothed / threshold) ^ exponent, 1, max_multiplier)
   "dial_move_rx_deg": 2,
   "dial_move_ry_deg": 2,
   "dial_move_rz_deg": 2,
-  "accel_max_multiplier": 8
+  "accel_max_multiplier": 8,
+  "stream_deck_name": "streamdeck-dials",
+  "jog_key": "2",
+  "axis_key": "3"
 }
 ```
 
@@ -257,10 +272,55 @@ to `rx`, `ry` and `rz`, so the same three dials can switch between translating
 and rotating. `dial_move_orientation` and the explicit `rx`/`ry`/`rz` commands
 are unaffected. The service starts in `translation` mode.
 
+With `stream_deck_name` and `axis_key` set, the service paints that key
+`Move XYZ` in gray in `translation` mode or `Rotate` in dark orange in
+`rotation` mode, as soon as the mode changes and again every 30 seconds. Point
+`axis_key` at the deck key that sends `toggle_axis_mode`, so the key that
+switches the mode also shows it.
+
 | Command                              | Response                                           |
 | ------------------------------------ | -------------------------------------------------- |
 | `{ "toggle_axis_mode": true }`       | `{ "status": "toggled", "axis_mode": "rotation" }` |
 | `{ "set_axis_mode": "translation" }` | `{ "status": "set", "axis_mode": "translation" }`  |
 | `{ "get_axis_mode": true }`          | `{ "axis_mode": "translation" }`                   |
+
+#### Jog on/off
+
+The jog wheels are off whenever the service starts, which includes every
+restart and every reconfigure. While they are off, dial readings return
+`{ "status": "jog_disabled", "axis": "x", "position": 42 }` and do not move the
+arm. The service still follows the dial's position, so the first turn after
+switching on moves one step from where the dial was left; turns made while off
+are never replayed. Switching off drops any turns not yet sent to the arm; a
+move already sent finishes.
+
+Once on, the jog wheels switch themselves off after `jog_idle_off_sec` (300 by
+default) without a dial turn.
+
+| Command                           | Response                   |
+| --------------------------------- | -------------------------- |
+| `{ "toggle_jog": true }`          | `{ "jog_enabled": true }`  |
+| `{ "set_jog_enabled": false }`    | `{ "jog_enabled": false }` |
+| `{ "get_jog_enabled": true }`     | `{ "jog_enabled": false }` |
+
+`Status` returns `jog_enabled` and `axis_mode`.
+
+With `stream_deck_name` and `jog_key` set, the service paints that key
+`Jog off` in red or `Jog on` in green, using the deck's `update_display`
+command: at startup, on every change, and every 30 seconds so a restarted deck
+shows the right state. If the deck is missing or refuses the update, the jog
+wheels still work and the error is logged. A deck key that toggles the jog
+wheels, with config text matching the state the service starts in:
+
+```json
+{
+  "key": 2,
+  "component": "dial-control",
+  "method": "do_command",
+  "args": [{ "toggle_jog": true }],
+  "text": "Jog off",
+  "color": "red"
+}
+```
 
 Any other command returns an `unknown command` error.
