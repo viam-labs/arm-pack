@@ -942,8 +942,8 @@ func TestPaintJogKey(t *testing.T) {
 	if len(sent) != 1 {
 		t.Fatalf("first paint sent %d updates, want 1", len(sent))
 	}
-	if p := sentPaint(sent[0], "2"); p["text"] != "Jog off" || p["color"] != "red" {
-		t.Errorf("off paint = %v, want Jog off / red", p)
+	if p := sentPaint(sent[0], "2"); p["text"] != "Jog off" || p["color"] != "gray" {
+		t.Errorf("off paint = %v, want Jog off / gray", p)
 	}
 
 	now = now.Add(10 * time.Second)
@@ -1053,7 +1053,7 @@ func TestPaintAxisKey(t *testing.T) {
 	s.paintDeckKeys()
 
 	sent := deck.sent()
-	want := [][2]string{{"Move XYZ", "gray"}, {"Rotate", "darkorange"}, {"Move XYZ", "gray"}}
+	want := [][2]string{{"Move XYZ", "sandybrown"}, {"Rotate", "teal"}, {"Move XYZ", "sandybrown"}}
 	if len(sent) != len(want) {
 		t.Fatalf("sent %d updates, want %d: %v", len(sent), len(want), sent)
 	}
@@ -1203,7 +1203,7 @@ func TestPaintManualKey(t *testing.T) {
 	s.paintDeckKeys()
 
 	sent := deck.sent()
-	want := [][2]string{{"Manual off", "gray"}, {"Manual on", "goldenrod"}, {"Manual ?", "dimgray"}}
+	want := [][2]string{{"Manual mode off", "gray"}, {"Manual mode on", "darkgoldenrod"}, {"Manual mode ?", "dimgray"}}
 	if len(sent) != len(want) {
 		t.Fatalf("sent %d updates, want %d: %v", len(sent), len(want), sent)
 	}

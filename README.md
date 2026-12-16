@@ -275,7 +275,7 @@ and rotating. `dial_move_orientation` and the explicit `rx`/`ry`/`rz` commands
 are unaffected. The service starts in `translation` mode.
 
 With `stream_deck_name` and `axis_key` set, the service paints that key
-`Move XYZ` in gray in `translation` mode or `Rotate` in dark orange in
+`Move XYZ` in sandy brown in `translation` mode or `Rotate` in teal in
 `rotation` mode, as soon as the mode changes and again every 30 seconds. Point
 `axis_key` at the deck key that sends `toggle_axis_mode`, so the key that
 switches the mode also shows it.
@@ -308,7 +308,7 @@ default) without a dial turn.
 `Status` returns `jog_enabled` and `axis_mode`.
 
 With `stream_deck_name` and `jog_key` set, the service paints that key
-`Jog off` in red or `Jog on` in green, using the deck's `update_display`
+`Jog off` in gray or `Jog on` in green, using the deck's `update_display`
 command: at startup, on every change, and every 30 seconds so a restarted deck
 shows the right state. If the deck is missing or refuses the update, the jog
 wheels still work and the error is logged. A deck key that toggles the jog
@@ -321,7 +321,7 @@ wheels, with config text matching the state the service starts in:
   "method": "do_command",
   "args": [{ "toggle_jog": true }],
   "text": "Jog off",
-  "color": "red"
+  "color": "gray"
 }
 ```
 
@@ -340,8 +340,8 @@ manual mode.
 | `{ "set_manual_mode": false }`  | `{ "manual_mode": false }` |
 | `{ "get_manual_mode": true }`   | `{ "manual_mode": false }` |
 
-With `stream_deck_name` and `manual_key` set, that key shows `Manual on` in
-goldenrod or `Manual off` in gray, or `Manual ?` when the arm cannot be asked.
+With `stream_deck_name` and `manual_key` set, that key shows `Manual mode on`
+in dark goldenrod or `Manual mode off` in gray, or `Manual mode ?` when the arm cannot be asked.
 Manual mode can change outside this service (from the app, or the arm's own
 timeout), so the key asks the arm every second. Point `manual_key` at the deck
 key that sends `toggle_manual_mode`.

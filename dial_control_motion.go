@@ -601,7 +601,7 @@ func (s *dialControlMotion) jogKeyPaint(context.Context) (text, color string) {
 	if on {
 		return "Jog on", "green"
 	}
-	return "Jog off", "red"
+	return "Jog off", "gray"
 }
 
 // axisKeyPaint is what the axis key shows.
@@ -610,9 +610,9 @@ func (s *dialControlMotion) axisKeyPaint(context.Context) (text, color string) {
 	mode := s.axisMode
 	s.dialMu.Unlock()
 	if mode == axisModeRotation {
-		return "Rotate", "darkorange"
+		return "Rotate", "teal"
 	}
-	return "Move XYZ", "gray"
+	return "Move XYZ", "sandybrown"
 }
 
 // manualKeyPaint is what the manual key shows. The arm owns manual mode, and
@@ -622,11 +622,11 @@ func (s *dialControlMotion) manualKeyPaint(ctx context.Context) (text, color str
 	on, err := s.arm.ManualMode(ctx, nil)
 	switch {
 	case err != nil:
-		return "Manual ?", "dimgray"
+		return "Manual mode ?", "dimgray"
 	case on:
-		return "Manual on", "goldenrod"
+		return "Manual mode on", "darkgoldenrod"
 	}
-	return "Manual off", "gray"
+	return "Manual mode off", "gray"
 }
 
 // setManualMode puts the arm into manual mode or takes it out. Entering it
