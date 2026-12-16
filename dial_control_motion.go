@@ -20,6 +20,7 @@ import (
 
 	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/components/arm"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/module/trace"
 	"go.viam.com/rdk/resource"
@@ -516,12 +517,12 @@ func (s *dialControlMotion) setJogEnabled(on bool, how string) map[string]any {
 
 // switchJog switches the jog wheels on or off for a command. Switching them on
 // takes the arm out of manual mode first, since the arm takes no position
-// moves in manual mode; if the arm cannot be asked or refuses, the jog wheels
-// stay off.
+// moves in manual mode; an arm without manual mode is taken as never in it.
+// If the arm cannot be asked or refuses, the jog wheels stay off.
 func (s *dialControlMotion) switchJog(ctx context.Context, on bool, how string) (map[string]any, error) {
 	if on {
 		manual, err := s.arm.ManualMode(ctx, nil)
-		if err != nil {
+		if err != nil && !rdkgrpc.IsUnimplementedError(err) {
 			return nil, fmt.Errorf("switch jog on: read manual mode: %w", err)
 		}
 		if manual {
