@@ -113,11 +113,13 @@ type DialControlMotionConfig struct {
 	JogIdleOffSec float64 `json:"jog_idle_off_sec,omitempty"`
 
 	// StreamDeckName is a stream deck service whose JogKey shows whether the
-	// jog wheels are on and whose AxisKey shows the axis mode. Each key is an
-	// index or name, as the deck's update_display command takes it.
+	// jog wheels are on, whose AxisKey shows the axis mode, and whose
+	// ManualKey shows whether the arm is in manual mode. Each key is an index
+	// or name, as the deck's update_display command takes it.
 	StreamDeckName string `json:"stream_deck_name,omitempty"`
 	JogKey         string `json:"jog_key,omitempty"`
 	AxisKey        string `json:"axis_key,omitempty"`
+	ManualKey      string `json:"manual_key,omitempty"`
 }
 
 func isRotationAxis(axis string) bool {
@@ -130,8 +132,8 @@ func (cfg *DialControlMotionConfig) Validate(path string) ([]string, []string, e
 	}
 	var optional []string
 	if cfg.StreamDeckName != "" {
-		if cfg.JogKey == "" && cfg.AxisKey == "" {
-			return nil, nil, fmt.Errorf("%s: stream_deck_name needs jog_key, axis_key or both", path)
+		if cfg.JogKey == "" && cfg.AxisKey == "" && cfg.ManualKey == "" {
+			return nil, nil, fmt.Errorf("%s: stream_deck_name needs at least one of jog_key, axis_key and manual_key", path)
 		}
 		// Optional: the deck's keys and dials already depend on this service,
 		// and the jog wheels must work while the deck is down.
@@ -297,7 +299,7 @@ type dialControlMotion struct {
 type deckKey struct {
 	key   string // index or name, as update_display takes it
 	what  string // what the key shows, for logs
-	paint func() (text, color string)
+	paint func(ctx context.Context) (text, color string)
 
 	shown     string // "text/color" last shown; "" before the first paint
 	shownAt   time.Time
@@ -344,6 +346,9 @@ func newDialControlMotion(_ context.Context, deps resource.Dependencies, rawConf
 			}
 			if conf.AxisKey != "" {
 				s.deckKeys = append(s.deckKeys, &deckKey{key: conf.AxisKey, what: "axis mode", paint: s.axisKeyPaint})
+			}
+			if conf.ManualKey != "" {
+				s.deckKeys = append(s.deckKeys, &deckKey{key: conf.ManualKey, what: "manual mode", paint: s.manualKeyPaint})
 			}
 		}
 	}
@@ -450,6 +455,27 @@ func (s *dialControlMotion) DoCommand(ctx context.Context, cmd map[string]any) (
 		s.dialMu.Unlock()
 		return map[string]any{"jog_enabled": on}, nil
 	}
+	if _, ok := cmd["toggle_manual_mode"]; ok {
+		on, err := s.arm.ManualMode(ctx, nil)
+		if err != nil {
+			return nil, fmt.Errorf("toggle_manual_mode: read manual mode: %w", err)
+		}
+		return s.setManualMode(ctx, !on)
+	}
+	if v, ok := cmd["set_manual_mode"]; ok {
+		on, isBool := v.(bool)
+		if !isBool {
+			return nil, fmt.Errorf("set_manual_mode: value must be true or false, got %T", v)
+		}
+		return s.setManualMode(ctx, on)
+	}
+	if _, ok := cmd["get_manual_mode"]; ok {
+		on, err := s.arm.ManualMode(ctx, nil)
+		if err != nil {
+			return nil, fmt.Errorf("get_manual_mode: %w", err)
+		}
+		return map[string]any{"manual_mode": on}, nil
+	}
 	if _, ok := cmd["get_axis_mode"]; ok {
 		s.dialMu.Lock()
 		mode := s.axisMode
@@ -463,7 +489,7 @@ func (s *dialControlMotion) DoCommand(ctx context.Context, cmd map[string]any) (
 		}
 	}
 
-	err := fmt.Errorf("unknown command, supported commands: dial_move_x/y/z/orientation/rx/ry/rz, toggle_jog, set_jog_enabled, get_jog_enabled, toggle_axis_mode, set_axis_mode, get_axis_mode")
+	err := fmt.Errorf("unknown command, supported commands: dial_move_x/y/z/orientation/rx/ry/rz, toggle_jog, set_jog_enabled, get_jog_enabled, toggle_manual_mode, set_manual_mode, get_manual_mode, toggle_axis_mode, set_axis_mode, get_axis_mode")
 	s.logger.Warnw("DoCommand", "error", err)
 	return nil, err
 }
@@ -539,32 +565,36 @@ func (s *dialControlMotion) deckKeyLoop() {
 // check tries again.
 func (s *dialControlMotion) paintDeckKeys() {
 	for _, k := range s.deckKeys {
-		text, color := k.paint()
-		shown := text + "/" + color
-		now := s.now()
-		if k.shown == shown && now.Sub(k.shownAt) < deckKeyRepaintEvery {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(s.cancelCtx, deckKeyCallTimeout)
-		_, err := s.deck.DoCommand(ctx, map[string]any{"update_display": map[string]any{
-			"keys": map[string]any{k.key: map[string]any{"text": text, "color": color}},
-		}})
-		cancel()
-		if err != nil {
-			if msg := err.Error(); msg != k.lastError {
-				s.logger.Warnw("cannot show the "+k.what+" on the stream deck", "stream_deck_name", s.cfg.StreamDeckName, "key", k.key, "error", err)
-				k.lastError = msg
-			}
-			continue
-		}
-		k.shown = shown
-		k.shownAt = now
-		k.lastError = ""
+		s.paintDeckKey(k)
 	}
 }
 
+func (s *dialControlMotion) paintDeckKey(k *deckKey) {
+	ctx, cancel := context.WithTimeout(s.cancelCtx, deckKeyCallTimeout)
+	defer cancel()
+	text, color := k.paint(ctx)
+	shown := text + "/" + color
+	now := s.now()
+	if k.shown == shown && now.Sub(k.shownAt) < deckKeyRepaintEvery {
+		return
+	}
+	_, err := s.deck.DoCommand(ctx, map[string]any{"update_display": map[string]any{
+		"keys": map[string]any{k.key: map[string]any{"text": text, "color": color}},
+	}})
+	if err != nil {
+		if msg := err.Error(); msg != k.lastError {
+			s.logger.Warnw("cannot show the "+k.what+" on the stream deck", "stream_deck_name", s.cfg.StreamDeckName, "key", k.key, "error", err)
+			k.lastError = msg
+		}
+		return
+	}
+	k.shown = shown
+	k.shownAt = now
+	k.lastError = ""
+}
+
 // jogKeyPaint is what the jog key shows.
-func (s *dialControlMotion) jogKeyPaint() (text, color string) {
+func (s *dialControlMotion) jogKeyPaint(context.Context) (text, color string) {
 	s.dialMu.Lock()
 	on := s.jogEnabled
 	s.dialMu.Unlock()
@@ -575,7 +605,7 @@ func (s *dialControlMotion) jogKeyPaint() (text, color string) {
 }
 
 // axisKeyPaint is what the axis key shows.
-func (s *dialControlMotion) axisKeyPaint() (text, color string) {
+func (s *dialControlMotion) axisKeyPaint(context.Context) (text, color string) {
 	s.dialMu.Lock()
 	mode := s.axisMode
 	s.dialMu.Unlock()
@@ -583,6 +613,35 @@ func (s *dialControlMotion) axisKeyPaint() (text, color string) {
 		return "Rotate", "darkorange"
 	}
 	return "Move XYZ", "gray"
+}
+
+// manualKeyPaint is what the manual key shows. The arm owns manual mode, and
+// it can change without this service (from the app, or the arm's own
+// timeout), so the key asks the arm on every check.
+func (s *dialControlMotion) manualKeyPaint(ctx context.Context) (text, color string) {
+	on, err := s.arm.ManualMode(ctx, nil)
+	switch {
+	case err != nil:
+		return "Manual ?", "dimgray"
+	case on:
+		return "Manual on", "goldenrod"
+	}
+	return "Manual off", "gray"
+}
+
+// setManualMode puts the arm into manual mode or takes it out. Entering it
+// switches the jog wheels off first, since the arm takes no position moves
+// while in manual mode.
+func (s *dialControlMotion) setManualMode(ctx context.Context, on bool) (map[string]any, error) {
+	if on {
+		s.setJogEnabled(false, "manual mode")
+	}
+	if err := s.arm.SetManualMode(ctx, on, 0, nil); err != nil {
+		return nil, fmt.Errorf("set manual mode %v: %w", on, err)
+	}
+	s.logger.Infow("arm manual mode " + jogWord(on))
+	s.deckStateChanged()
+	return map[string]any{"manual_mode": on}, nil
 }
 
 // dropPending discards the turns waiting for the next flush.
