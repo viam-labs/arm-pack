@@ -661,7 +661,8 @@ func TestLifecycle(t *testing.T) {
 // does, with an injected arm and, when deck is non-nil, a stream deck.
 func newJogTestService(t *testing.T, cfg *DialControlMotionConfig, deck resource.Resource) *dialControlMotion {
 	t.Helper()
-	deps := resource.Dependencies{arm.Named(cfg.ArmName): inject.NewArm(cfg.ArmName)}
+	a, _ := fakeManualArm()
+	deps := resource.Dependencies{arm.Named(cfg.ArmName): a}
 	if deck != nil {
 		deps[deck.Name()] = deck
 	}
@@ -703,6 +704,7 @@ func TestJogStartsOff(t *testing.T) {
 func TestJogCommands(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, &DialControlMotionConfig{})
+	s.arm, _ = fakeManualArm()
 	s.jogEnabled = false
 
 	res, err := s.DoCommand(ctx, map[string]any{"toggle_jog": true})

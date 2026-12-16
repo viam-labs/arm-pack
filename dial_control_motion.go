@@ -440,14 +440,14 @@ func (s *dialControlMotion) DoCommand(ctx context.Context, cmd map[string]any) (
 		s.dialMu.Lock()
 		on := !s.jogEnabled
 		s.dialMu.Unlock()
-		return s.setJogEnabled(on, "toggled"), nil
+		return s.switchJog(ctx, on, "toggled")
 	}
 	if v, ok := cmd["set_jog_enabled"]; ok {
 		on, isBool := v.(bool)
 		if !isBool {
 			return nil, fmt.Errorf("set_jog_enabled: value must be true or false, got %T", v)
 		}
-		return s.setJogEnabled(on, "set"), nil
+		return s.switchJog(ctx, on, "set")
 	}
 	if _, ok := cmd["get_jog_enabled"]; ok {
 		s.dialMu.Lock()
@@ -512,6 +512,25 @@ func (s *dialControlMotion) setJogEnabled(on bool, how string) map[string]any {
 		s.deckStateChanged()
 	}
 	return map[string]any{"jog_enabled": on}
+}
+
+// switchJog switches the jog wheels on or off for a command. Switching them on
+// takes the arm out of manual mode first, since the arm takes no position
+// moves in manual mode; if the arm cannot be asked or refuses, the jog wheels
+// stay off.
+func (s *dialControlMotion) switchJog(ctx context.Context, on bool, how string) (map[string]any, error) {
+	if on {
+		manual, err := s.arm.ManualMode(ctx, nil)
+		if err != nil {
+			return nil, fmt.Errorf("switch jog on: read manual mode: %w", err)
+		}
+		if manual {
+			if _, err := s.setManualMode(ctx, false); err != nil {
+				return nil, fmt.Errorf("switch jog on: %w", err)
+			}
+		}
+	}
+	return s.setJogEnabled(on, how), nil
 }
 
 // switchOffIfIdle switches the jog wheels off once they have gone
