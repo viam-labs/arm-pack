@@ -10,6 +10,7 @@ import (
 
 	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/components/arm"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/resource"
 	generic "go.viam.com/rdk/services/generic"
@@ -1269,6 +1270,28 @@ func TestJogOnStaysOffWhenManualModeFails(t *testing.T) {
 			}
 			if s.jogEnabled {
 				t.Error("jog wheels on although manual mode could not be left")
+			}
+		})
+	}
+}
+
+// TestJogOnWithoutManualModeSupport checks that an arm answering ManualMode
+// with an unimplemented error, as the fake and sim arms and arm modules
+// without manual mode do, still lets the jog wheels switch on.
+func TestJogOnWithoutManualModeSupport(t *testing.T) {
+	for name, unimplemented := range map[string]error{
+		"grpc status": rdkgrpc.UnimplementedError,
+		"plain error": errors.New("manual mode unimplemented"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestService(t, &DialControlMotionConfig{})
+			s.arm = &inject.Arm{ManualModeFunc: func(context.Context, map[string]any) (bool, error) {
+				return false, unimplemented
+			}}
+			s.jogEnabled = false
+			res, err := s.DoCommand(context.Background(), map[string]any{"toggle_jog": true})
+			if err != nil || res["jog_enabled"] != true {
+				t.Errorf("toggle_jog = (%v, %v), want on", res, err)
 			}
 		})
 	}
