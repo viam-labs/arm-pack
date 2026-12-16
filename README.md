@@ -160,7 +160,8 @@ The following attribute template can be used to configure this model:
   "jog_idle_off_sec": <float>,
   "stream_deck_name": "<string>",
   "jog_key": "<string>",
-  "axis_key": "<string>"
+  "axis_key": "<string>",
+  "manual_key": "<string>"
 }
 ```
 
@@ -189,9 +190,10 @@ The following attributes are available for this model:
 | `accel_rotation_exponent`        | float  | Optional  | Override of `accel_exponent` for rotation axes. Falls back to the translation value.                                                          |
 | `accel_rotation_smoothing_alpha` | float  | Optional  | Override of `accel_smoothing_alpha` for rotation axes. Falls back to the translation value.                                                   |
 | `jog_idle_off_sec`               | float  | Optional  | Seconds without a dial turn before the jog wheels switch themselves off. Defaults to `300`. A negative value keeps them on until switched off. |
-| `stream_deck_name`               | string | Optional  | Stream deck service whose `jog_key` and `axis_key` show the jog state and axis mode. Added as an optional dependency. Needs at least one of the two keys. |
+| `stream_deck_name`               | string | Optional  | Stream deck service whose `jog_key`, `axis_key` and `manual_key` show the jog state, axis mode and manual mode. Added as an optional dependency. Needs at least one of the three keys. |
 | `jog_key`                        | string | Optional  | The key on `stream_deck_name` that shows whether the jog wheels are on, by index or name.                                                     |
 | `axis_key`                       | string | Optional  | The key on `stream_deck_name` that shows the axis mode, by index or name.                                                                     |
+| `manual_key`                     | string | Optional  | The key on `stream_deck_name` that shows whether the arm is in manual mode, by index or name.                                                 |
 
 The acceleration multiplier for an axis is computed every drain window as:
 
@@ -322,5 +324,26 @@ wheels, with config text matching the state the service starts in:
   "color": "red"
 }
 ```
+
+#### Manual mode
+
+These commands drive the arm's own manual mode (on an xArm, the controller's
+teach mode: the motors hold the arm against gravity while it is pushed by
+hand), through the standard arm `SetManualMode` and `ManualMode` calls. The
+arm refuses to enter manual mode while a motion is running. Entering it
+switches the jog wheels off first, since the arm takes no position moves in
+manual mode.
+
+| Command                         | Response                   |
+| ------------------------------- | -------------------------- |
+| `{ "toggle_manual_mode": true }` | `{ "manual_mode": true }`  |
+| `{ "set_manual_mode": false }`  | `{ "manual_mode": false }` |
+| `{ "get_manual_mode": true }`   | `{ "manual_mode": false }` |
+
+With `stream_deck_name` and `manual_key` set, that key shows `Manual on` in
+goldenrod or `Manual off` in gray, or `Manual ?` when the arm cannot be asked.
+Manual mode can change outside this service (from the app, or the arm's own
+timeout), so the key asks the arm every second. Point `manual_key` at the deck
+key that sends `toggle_manual_mode`.
 
 Any other command returns an `unknown command` error.
