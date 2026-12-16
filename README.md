@@ -332,7 +332,9 @@ teach mode: the motors hold the arm against gravity while it is pushed by
 hand), through the standard arm `SetManualMode` and `ManualMode` calls. The
 arm refuses to enter manual mode while a motion is running. Entering it
 switches the jog wheels off first, since the arm takes no position moves in
-manual mode.
+manual mode, and switching the jog wheels on takes the arm out of manual mode
+first; if the arm cannot be asked or refuses, the jog wheels stay off.
+Switching the jog wheels off leaves manual mode alone.
 
 | Command                         | Response                   |
 | ------------------------------- | -------------------------- |
