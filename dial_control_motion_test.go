@@ -1124,3 +1124,99 @@ func TestDeckKeyLoopRepaintsAxisKeyOnToggle(t *testing.T) {
 	}
 	waitFor("axis", "Rotate")
 }
+
+// fakeManualArm is an injected arm whose manual mode is held in the returned
+// bool.
+func fakeManualArm() (*inject.Arm, *bool) {
+	manual := false
+	a := inject.NewArm("arm")
+	a.ManualModeFunc = func(context.Context, map[string]any) (bool, error) { return manual, nil }
+	a.SetManualModeFunc = func(_ context.Context, on bool, enabledFor time.Duration, _ map[string]any) error {
+		if enabledFor != 0 {
+			return errors.New("unexpected enabledFor")
+		}
+		manual = on
+		return nil
+	}
+	return a, &manual
+}
+
+func TestManualModeCommands(t *testing.T) {
+	ctx := context.Background()
+	s := newTestService(t, &DialControlMotionConfig{})
+	a, manual := fakeManualArm()
+	s.arm = a
+
+	res, err := s.DoCommand(ctx, map[string]any{"toggle_manual_mode": true})
+	if err != nil || res["manual_mode"] != true || !*manual {
+		t.Fatalf("toggle_manual_mode from off = (%v, %v), arm %v; want on", res, err, *manual)
+	}
+	if s.jogEnabled {
+		t.Error("entering manual mode left the jog wheels on")
+	}
+	res, err = s.DoCommand(ctx, map[string]any{"get_manual_mode": true})
+	if err != nil || res["manual_mode"] != true {
+		t.Errorf("get_manual_mode = (%v, %v), want on", res, err)
+	}
+	res, err = s.DoCommand(ctx, map[string]any{"toggle_manual_mode": true})
+	if err != nil || res["manual_mode"] != false || *manual {
+		t.Errorf("toggle_manual_mode from on = (%v, %v), arm %v; want off", res, err, *manual)
+	}
+	res, err = s.DoCommand(ctx, map[string]any{"set_manual_mode": true})
+	if err != nil || !*manual {
+		t.Errorf("set_manual_mode true = (%v, %v), arm %v; want on", res, err, *manual)
+	}
+	if _, err := s.DoCommand(ctx, map[string]any{"set_manual_mode": "on"}); err == nil {
+		t.Error("set_manual_mode with a string: expected error, got nil")
+	}
+}
+
+// TestManualModeArmRefuses checks that an arm refusing manual mode (for
+// example while it is moving) returns the error and leaves the jog wheels off.
+func TestManualModeArmRefuses(t *testing.T) {
+	s := newTestService(t, &DialControlMotionConfig{})
+	a := inject.NewArm("arm")
+	a.SetManualModeFunc = func(context.Context, bool, time.Duration, map[string]any) error {
+		return errors.New("cannot enter manual mode: a motion is in progress")
+	}
+	s.arm = a
+	if _, err := s.DoCommand(context.Background(), map[string]any{"set_manual_mode": true}); err == nil {
+		t.Fatal("set_manual_mode while the arm refuses: expected error, got nil")
+	}
+	if s.jogEnabled {
+		t.Error("jog wheels still on after asking for manual mode")
+	}
+}
+
+func TestPaintManualKey(t *testing.T) {
+	deck := newFakeDeck()
+	s := newTestService(t, &DialControlMotionConfig{StreamDeckName: "deck", ManualKey: "2"})
+	a, manual := fakeManualArm()
+	s.arm = a
+	s.deck = deck
+	s.deckKeys = []*deckKey{{key: "2", what: "manual mode", paint: s.manualKeyPaint}}
+
+	s.paintDeckKeys()
+	*manual = true // changed outside the service, as from the app
+	s.paintDeckKeys()
+	a.ManualModeFunc = func(context.Context, map[string]any) (bool, error) { return false, errors.New("arm unreachable") }
+	s.paintDeckKeys()
+
+	sent := deck.sent()
+	want := [][2]string{{"Manual off", "gray"}, {"Manual on", "goldenrod"}, {"Manual ?", "dimgray"}}
+	if len(sent) != len(want) {
+		t.Fatalf("sent %d updates, want %d: %v", len(sent), len(want), sent)
+	}
+	for i, w := range want {
+		if p := sentPaint(sent[i], "2"); p["text"] != w[0] || p["color"] != w[1] {
+			t.Errorf("update %d = %v, want %s / %s", i, p, w[0], w[1])
+		}
+	}
+}
+
+func TestConfigValidateManualKeyOnly(t *testing.T) {
+	cfg := &DialControlMotionConfig{ArmName: "arm", StreamDeckName: "deck", ManualKey: "2"}
+	if _, _, err := cfg.Validate("p"); err != nil {
+		t.Fatalf("Validate with only manual_key: %v", err)
+	}
+}
