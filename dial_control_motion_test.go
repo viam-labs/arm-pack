@@ -1222,3 +1222,54 @@ func TestConfigValidateManualKeyOnly(t *testing.T) {
 		t.Fatalf("Validate with only manual_key: %v", err)
 	}
 }
+
+func TestJogOnLeavesManualMode(t *testing.T) {
+	ctx := context.Background()
+	s := newTestService(t, &DialControlMotionConfig{})
+	a, manual := fakeManualArm()
+	s.arm = a
+	s.jogEnabled = false
+	*manual = true
+
+	res, err := s.DoCommand(ctx, map[string]any{"toggle_jog": true})
+	if err != nil || res["jog_enabled"] != true {
+		t.Fatalf("toggle_jog in manual mode = (%v, %v), want on", res, err)
+	}
+	if *manual {
+		t.Error("arm still in manual mode after the jog wheels switched on")
+	}
+
+	*manual = true // entered again by hand, from the app
+	if _, err := s.DoCommand(ctx, map[string]any{"set_jog_enabled": false}); err != nil {
+		t.Fatalf("set_jog_enabled false: %v", err)
+	}
+	if !*manual {
+		t.Error("switching the jog wheels off left manual mode")
+	}
+}
+
+func TestJogOnStaysOffWhenManualModeFails(t *testing.T) {
+	for name, a := range map[string]*inject.Arm{
+		"cannot read": {ManualModeFunc: func(context.Context, map[string]any) (bool, error) {
+			return false, errors.New("arm unreachable")
+		}},
+		"refuses to leave": {
+			ManualModeFunc: func(context.Context, map[string]any) (bool, error) { return true, nil },
+			SetManualModeFunc: func(context.Context, bool, time.Duration, map[string]any) error {
+				return errors.New("controller busy")
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestService(t, &DialControlMotionConfig{})
+			s.arm = a
+			s.jogEnabled = false
+			if _, err := s.DoCommand(context.Background(), map[string]any{"toggle_jog": true}); err == nil {
+				t.Error("toggle_jog: expected error, got nil")
+			}
+			if s.jogEnabled {
+				t.Error("jog wheels on although manual mode could not be left")
+			}
+		})
+	}
+}
